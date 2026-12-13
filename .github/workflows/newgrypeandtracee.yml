@@ -11,13 +11,15 @@ permissions:
 
 jobs:
 
-###############################################################################
-# GRYPE SCAN
-###############################################################################
+  #########################################################################
+  # GRYPE VULNERABILITY SCANNING
+  #########################################################################
 
   grype-scan:
+    runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - image_name: nginx
@@ -28,8 +30,6 @@ jobs:
 
           - image_name: ubuntu
             image_tag: "22.04"
-
-    runs-on: ubuntu-latest
 
     steps:
 
@@ -38,238 +38,11 @@ jobs:
 
       - name: Pull Image
         run: |
-          docker pull ${{ matrix.image_name }}:${{ matrix.image_tag }}
+          docker pull \
+            "${{ matrix.image_name }}:${{ matrix.image_tag }}"
 
       - name: Install Grype
         run: |
-          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh \
-          | sudo sh -s -- -b /usr/local/bin
-
-      - name: Record Start Time
-        run: |
-          echo "START_TIME=$(date +%s)" >> $GITHUB_ENV
-
-      - name: Run Grype JSON Scan
-        run: |
-          grype ${{ matrix.image_name }}:${{ matrix.image_tag }} \
-            -o json > grype-results.json
-
-      - name: Run Grype Table Scan
-        run: |
-          grype ${{ matrix.image_name }}:${{ matrix.image_tag }} \
-            -o table > grype-results.txt
-
-      - name: Display Results
-        run: |
-          cat grype-results.txt
-
-      - name: Generate Vulnerability Summary
-        run: |
-          jq '
-          [.matches[].vulnerability.severity]
-          | group_by(.)
-          | map({
-              severity: .[0],
-              count: length
-            })
-          ' grype-results.json > grype-summary.json
-
-          echo "===== GRYPE SUMMARY ====="
-          cat grype-summary.json
-
-      - name: Calculate Performance
-        run: |
-          END_TIME=$(date +%s)
-
-          echo "Scan Time: $((END_TIME-START_TIME)) seconds" \
-            > performance.txt
-
-          echo "" >> performance.txt
-          echo "CPU INFORMATION" >> performance.txt
-          lscpu >> performance.txt
-
-          echo "" >> performance.txt
-          echo "MEMORY INFORMATION" >> performance.txt
-          free -m >> performance.txt
-
-      - name: Upload Grype Results
-        uses: actions/upload-artifact@v4
-        with:
-          name: grype-${{ matrix.image_name }}
-          path: |
-            grype-results.json
-            grype-results.txt
-            grype-summary.json
-            performance.txt
-  ###############################################################################
-  # TRACEE RUNTIME TESTS - KUBERNETES USING KIND
-  ###############################################################################
-
-  tracee-runtime-test:
-
-    needs: grype-scan
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image_name: nginx
-            image_tag: latest
-            pod_name: nginx-tracee-test
-
-          - image_name: redis
-            image_tag: latest
-            pod_name: redis-tracee-test
-
-          - image_name: ubuntu
-            image_tag: "22.04"
-            pod_name: ubuntu-tracee-test
-
-    runs-on: ubuntu-latest
-
-    steps:
-
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      #########################################################################
-      # SETUP - CREATE KIND CLUSTER
-      #########################################################################
-
-      - name: Create Kind Cluster
-        uses: helm/kind-action@v1
-        with:
-          version: v0.20.0
-
-      #########################################################################
-      # INSTALL TRACEE
-      #########################################################################
-
-      - name: Install Tracee
-        run: |
-          helm repo add aqua https://aquasecurity.github.io/helm-charts/
-          helm repo update
-
-          helm install tracee aqua/tracee \
-            --namespace tracee \
-            --create-namespace \
-            --set hostPID=true \
-            --timeout 10m
-
-          echo "===== TRACEE PODS ====="
-          kubectl get pods -n tracee -o wide
-
-          echo "===== TRACEE DAEMONSET ====="
-          kubectl get daemonset -n tracee
-
-      #########################################################################
-      # DEPLOY TEST CONTAINER AS KUBERNETES POD
-      #########################################################################
-
-      - name: Deploy Test Container
-        run: |
-          kubectl run ${{ matrix.pod_name }} \
-            --image=${{ matrix.image_name }}:${{ matrix.image_tag }} \
-            --restart=Never \
-            --command -- sleep 3600
-
-          kubectl wait \
-            --for=condition=Ready \
-            pod/${{ matrix.pod_name }} \
-            --timeout=120s
-
-          sleep 10
-
-      #########################################################################
-      # ATTACK 1 - READ SHADOW
-      #########################################################################
-
-      - name: Attack 1 - Read Sensitive File
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            cat /etc/shadow
-
-          sleep 15
-
-      #########################################################################
-      # ATTACK 2 - MODIFY PASSWD
-      #########################################################################
-
-      - name: Attack 2 - Modify Passwd
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            sh -c "echo thesis-test >> /etc/passwd"
-
-          sleep 15
-
-      #########################################################################
-      # ATTACK 3 - SPAWN SHELL
-      #########################################################################
-
-      - name: Attack 3 - Shell Execution
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            sh -c "id"
-
-          sleep 15
-
-      #########################################################################
-      # BENIGN ACTIVITY
-      #########################################################################
-
-      - name: Benign Activity
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            touch /tmp/normal-file.txt
-
-          sleep 15
-
-      #########################################################################
-      # COLLECT RESULTS
-      #########################################################################
-
-      - name: Collect Tracee Logs
-        if: always()
-        run: |
-          echo "===== TRACEE POD STATUS ====="
-          kubectl get pods -n tracee -o wide
-
-          echo "===== TRACEE DAEMONSET ====="
-          kubectl get daemonset -n tracee
-
-          echo "===== TRACEE LOGS ====="
-          kubectl logs \
-            -n tracee \
-            daemonset/tracee \
-            --all-containers=true \
-            --timestamps=true \
-            --tail=-1 > tracee.log 2>&1 || true
-
-          echo "===== TRACEE LOG SIZE ====="
-          wc -l tracee.log
-
-          echo "===== TRACEE POD DETAILS ====="
-          kubectl describe pods -n tracee \
-            > tracee-diagnostics.txt 2>&1 || true
-
-          echo "===== TRACEE EVENTS ====="
-          grep -Ei \
-            "shadow|passwd|execve|openat" \
-            tracee.log || true
-
-      #########################################################################
-      # UPLOAD TRACEE RESULTS
-      #########################################################################
-
-      - name: Upload Tracee Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tracee-${{ matrix.image_name }}
-          path: |
-            tracee.log
-            tracee-diagnostics.txt
+          curl -sSfL \
+            https://raw.githubusercontent.com/anchore/grype/main/install.sh \
+  
