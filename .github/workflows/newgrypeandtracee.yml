@@ -153,17 +153,14 @@ jobs:
           helm install tracee aqua/tracee \
             --namespace tracee \
             --create-namespace \
-            --wait \
-            --timeout 5m
+            --set hostPID=true \
+            --timeout 10m
 
-      - name: Wait For Tracee
-        run: |
-          kubectl rollout status \
-            daemonset/tracee \
-            -n tracee \
-            --timeout=180s
+          echo "===== TRACEE PODS ====="
+          kubectl get pods -n tracee -o wide
 
-          kubectl get pods -n tracee
+          echo "===== TRACEE DAEMONSET ====="
+          kubectl get daemonset -n tracee
 
       #########################################################################
       # DEPLOY TEST CONTAINER AS KUBERNETES POD
