@@ -1,0 +1,357 @@
+name: Container Security Pipeline - Trivy Falco Tracee
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+
+  trivy-scan:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image_name: nginx
+            image_tag: latest
+          - image_name: redis
+            image_tag: latest
+          - image_name: ubuntu
+            image_tag: "22.04"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull image
+        run: |
+          docker pull "${{ matrix.image_name }}:${{ matrix.image_tag }}"
+
+      - name: Record image and environment
+        run: |
+          docker image inspect \
+            "${{ matrix.image_name }}:${{ matrix.image_tag }}" \
+            > image-metadata.json
+
+          uname -a > environment.txt
+          docker version >> environment.txt
+
+      - name: Run Trivy JSON scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ matrix.image_name }}:${{ matrix.image_tag }}
+          format: json
+          output: trivy-results.json
+          exit-code: "0"
+
+      - name: Run Trivy table scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ matrix.image_name }}:${{ matrix.image_tag }}
+          format: table
+          output: trivy-results.txt
+          exit-code: "0"
+
+      - name: Show results
+        run: cat trivy-results.txt
+
+      - name: Upload scan evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.image_name }}
+          path: |
+            trivy-results.json
+            trivy-results.txt
+            image-metadata.json
+            environment.txt
+
+  runtime-comparison:
+    needs: trivy-scan
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image_name: nginx
+            image_tag: latest
+            pod_name: nginx-runtime-test
+
+          - image_name: redis
+            image_tag: latest
+            pod_name: redis-runtime-test
+
+          - image_name: ubuntu
+            image_tag: "22.04"
+            pod_name: ubuntu-runtime-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create KinD cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: thesis-security
+
+      - name: Record experimental environment
+        run: |
+          mkdir -p results
+
+          kubectl version > results/kubernetes-version.txt
+          kubectl get nodes -o wide > results/nodes.txt
+          uname -a > results/host.txt
+          docker version > results/docker-version.txt
+
+      - name: Configure Helm repositories
+        run: |
+          helm repo add falcosecurity \
+            https://falcosecurity.github.io/charts
+
+          helm repo add aqua \
+            https://aquasecurity.github.io/helm-charts/
+
+          helm repo update
+
+      # --------------------------------------------------
+      # FALCO CONFIGURATION
+      # --------------------------------------------------
+
+      - name: Create Falco configuration
+        run: |
+          cat > falco-values.yaml <<'EOF'
+          driver:
+            kind: modern_ebpf
+
+          falco:
+            json_output: true
+            json_include_output_property: true
+            rule_matching: all
+
+          customRules:
+            thesis-rules.yaml: |-
+              - rule: Thesis Shadow File Read
+                desc: Detect successful reads of /etc/shadow
+                condition: >
+                  evt.type in (open, openat, openat2)
+                  and evt.is_open_read=true
+                  and fd.name=/etc/shadow
+                  and container
+                output: >
+                  THESIS_SHADOW_READ
+                  container=%container.name
+                  process=%proc.name
+                  file=%fd.name
+                priority: WARNING
+
+              - rule: Thesis Passwd Modification
+                desc: Detect writes to /etc/passwd
+                condition: >
+                  evt.type in (open, openat, openat2)
+                  and evt.is_open_write=true
+                  and fd.name=/etc/passwd
+                  and container
+                output: >
+                  THESIS_PASSWD_WRITE
+                  container=%container.name
+                  process=%proc.name
+                  file=%fd.name
+                priority: WARNING
+
+              - rule: Thesis Shell Execution
+                desc: Detect shell execution inside a container
+                condition: >
+                  spawned_process
+                  and container
+                  and proc.name in (sh, bash, dash)
+                output: >
+                  THESIS_SHELL_EXEC
+                  container=%container.name
+                  command=%proc.cmdline
+                priority: WARNING
+          EOF
+
+      - name: Install Falco
+        run: |
+          helm install falco falcosecurity/falco \
+            --namespace falco \
+            --create-namespace \
+            --version 9.2.2 \
+            -f falco-values.yaml \
+            --wait \
+            --timeout 5m
+
+          kubectl rollout status \
+            daemonset/falco \
+            -n falco \
+            --timeout=180s
+
+      # --------------------------------------------------
+      # TRACEE INSTALLATION
+      # --------------------------------------------------
+
+      - name: Install Tracee
+        run: |
+          helm install tracee aqua/tracee \
+            --namespace tracee \
+            --create-namespace \
+            --wait \
+            --timeout 5m
+
+          kubectl rollout status \
+            daemonset/tracee \
+            -n tracee \
+            --timeout=180s
+
+      - name: Verify monitoring tools
+        run: |
+          kubectl get pods -n falco -o wide
+          kubectl get pods -n tracee -o wide
+
+          helm list -A > results/helm-releases.txt
+
+          helm get values falco -n falco \
+            > results/falco-values.yaml
+
+          helm get values tracee -n tracee \
+            > results/tracee-values.yaml
+
+      # --------------------------------------------------
+      # DEPLOY TEST WORKLOAD
+      # --------------------------------------------------
+
+      - name: Deploy test pod
+        run: |
+          kubectl run "${{ matrix.pod_name }}" \
+            --image="${{ matrix.image_name }}:${{ matrix.image_tag }}" \
+            --restart=Never \
+            --command -- sleep 3600
+
+          kubectl wait \
+            --for=condition=Ready \
+            "pod/${{ matrix.pod_name }}" \
+            --timeout=180s
+
+          kubectl get pod "${{ matrix.pod_name }}" \
+            -o yaml > results/test-pod.yaml
+
+          kubectl get pod "${{ matrix.pod_name }}" \
+            -o jsonpath='{.status.containerStatuses[0].imageID}' \
+            > results/image-id.txt
+
+      # --------------------------------------------------
+      # RUN EXPERIMENTS
+      # --------------------------------------------------
+
+      - name: Execute experimental scenarios
+        env:
+          POD_NAME: ${{ matrix.pod_name }}
+        run: |
+          set +e
+
+          echo "scenario,exit_code" > results/scenarios.csv
+
+          echo "START SHADOW READ" \
+            >> results/scenario-markers.txt
+          date -u +%FT%TZ >> results/scenario-markers.txt
+
+          kubectl exec "$POD_NAME" -- \
+            sh -c 'cat /etc/shadow >/dev/null'
+          CODE=$?
+          echo "shadow_read,$CODE" >> results/scenarios.csv
+          sleep 15
+
+          echo "START PASSWD WRITE" \
+            >> results/scenario-markers.txt
+          date -u +%FT%TZ >> results/scenario-markers.txt
+
+          kubectl exec "$POD_NAME" -- \
+            sh -c 'echo thesis-test >> /etc/passwd'
+          CODE=$?
+          echo "passwd_write,$CODE" >> results/scenarios.csv
+          sleep 15
+
+          echo "START SHELL EXECUTION" \
+            >> results/scenario-markers.txt
+          date -u +%FT%TZ >> results/scenario-markers.txt
+
+          kubectl exec "$POD_NAME" -- \
+            sh -c 'id'
+          CODE=$?
+          echo "shell_execution,$CODE" >> results/scenarios.csv
+          sleep 15
+
+          echo "START BENIGN ACTIVITY" \
+            >> results/scenario-markers.txt
+          date -u +%FT%TZ >> results/scenario-markers.txt
+
+          kubectl exec "$POD_NAME" -- \
+            touch /tmp/normal-file.txt
+          CODE=$?
+          echo "benign_activity,$CODE" >> results/scenarios.csv
+          sleep 15
+
+          echo "END EXPERIMENT" \
+            >> results/scenario-markers.txt
+          date -u +%FT%TZ >> results/scenario-markers.txt
+
+          cat results/scenarios.csv
+
+      # --------------------------------------------------
+      # COLLECT RESULTS
+      # --------------------------------------------------
+
+      - name: Collect Falco logs
+        if: always()
+        run: |
+          kubectl logs \
+            -n falco \
+            daemonset/falco \
+            -c falco \
+            --timestamps=true \
+            --tail=-1 \
+            > results/falco.log 2>&1 || true
+
+          grep -E \
+            "THESIS_SHADOW_READ|THESIS_PASSWD_WRITE|THESIS_SHELL_EXEC" \
+            results/falco.log \
+            > results/falco-thesis-alerts.txt || true
+
+      - name: Collect Tracee logs
+        if: always()
+        run: |
+          kubectl logs \
+            -n tracee \
+            daemonset/tracee \
+            --all-containers=true \
+            --timestamps=true \
+            --tail=-1 \
+            > results/tracee.log 2>&1 || true
+
+      - name: Collect diagnostic information
+        if: always()
+        run: |
+          kubectl get pods -A -o wide \
+            > results/all-pods.txt 2>&1 || true
+
+          kubectl describe pods -n falco \
+            > results/falco-diagnostics.txt 2>&1 || true
+
+          kubectl describe pods -n tracee \
+            > results/tracee-diagnostics.txt 2>&1 || true
+
+          kubectl get events -A \
+            > results/kubernetes-events.txt 2>&1 || true
+
+      - name: Upload runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.image_name }}
+          path: results/
