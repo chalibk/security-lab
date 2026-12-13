@@ -223,16 +223,35 @@ jobs:
 
       - name: Wait For Tracee
         run: |
-          echo "Waiting for Tracee to become ready"
+          echo "===== WAITING FOR TRACEE ====="
 
-          kubectl rollout status \
+          if ! kubectl rollout status \
             daemonset/tracee \
             -n tracee \
-            --timeout=300s
+            --timeout=180s; then
 
-          echo "===== TRACEE READY ====="
+            echo "===== TRACEE POD STATUS ====="
+            kubectl get pods -n tracee -o wide
 
-          kubectl get pods -n tracee -o wide
+            echo "===== TRACEE DAEMONSET ====="
+            kubectl describe daemonset tracee -n tracee
+
+            echo "===== TRACEE CONTAINER LOGS ====="
+            kubectl logs \
+              -n tracee \
+              daemonset/tracee \
+              -c tracee \
+              --timestamps=true \
+              --tail=-1 || true
+
+            echo "===== KUBERNETES EVENTS ====="
+            kubectl get events -n tracee \
+              --sort-by=.lastTimestamp
+
+            exit 1
+          fi
+
+          echo "Tracee is ready"
 
       - name: Verify Tracee Configuration
         run: |
@@ -510,3 +529,4 @@ jobs:
         with:
           name: tracee-${{ matrix.image_name }}
           path: results/
+    
