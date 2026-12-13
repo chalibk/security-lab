@@ -270,20 +270,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tracee-${{ matrix.image_name }}
-          path: tracee.log
-      - name: Check Tracee Runtime Events
-        if: always()
-        run: |
-          echo "===== TRACEE POD STATUS ====="
-          kubectl get pods -n tracee -o wide
-
-          echo "===== TRACEE LOGS ====="
-          kubectl logs \
-            -n tracee \
-            daemonset/tracee \
-            --all-containers=true \
-            --timestamps=true \
-            --tail=-1
-
-          echo "===== TRACEE DIAGNOSTICS ====="
-          kubectl describe pods -n tracee
+          path: |
+            tracee.log
+            tracee-diagnostics.txt
