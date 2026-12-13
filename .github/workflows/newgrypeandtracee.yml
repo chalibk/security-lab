@@ -235,23 +235,31 @@ jobs:
       - name: Collect Tracee Logs
         if: always()
         run: |
+          echo "===== TRACEE POD STATUS ====="
+          kubectl get pods -n tracee -o wide
+
+          echo "===== TRACEE DAEMONSET ====="
+          kubectl get daemonset -n tracee
+
+          echo "===== TRACEE LOGS ====="
           kubectl logs \
             -n tracee \
             daemonset/tracee \
             --all-containers=true \
             --timestamps=true \
-            --tail=5000 > tracee.log 2>&1 || true
+            --tail=-1 > tracee.log 2>&1 || true
 
-          echo "===== SHADOW EVENTS ====="
-          grep -i shadow tracee.log || true
+          echo "===== TRACEE LOG SIZE ====="
+          wc -l tracee.log
 
-          echo "===== PASSWD EVENTS ====="
-          grep -i passwd tracee.log || true
+          echo "===== TRACEE POD DETAILS ====="
+          kubectl describe pods -n tracee \
+            > tracee-diagnostics.txt 2>&1 || true
 
-          echo "===== SHELL EVENTS ====="
-          grep -iE "execve|bash|sh|id" tracee.log || true
-
-          tail -n 200 tracee.log
+          echo "===== TRACEE EVENTS ====="
+          grep -Ei \
+            "shadow|passwd|execve|openat" \
+            tracee.log || true
 
       #########################################################################
       # UPLOAD TRACEE RESULTS
