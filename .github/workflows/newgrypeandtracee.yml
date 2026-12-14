@@ -1,6 +1,15 @@
+name: Tracee Runtime Monitoring in KinD
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
   tracee-runtime-test:
-    needs: grype-scan
     runs-on: ubuntu-latest
+    timeout-minutes: 35
 
     strategy:
       fail-fast: false
@@ -27,43 +36,34 @@
         with:
           version: v0.20.0
 
+      - name: Verify Kubernetes
+        run: |
+          kubectl cluster-info
+          kubectl get nodes -o wide
+          kubectl get pods -A
+
       - name: Install Tracee
         run: |
-          helm repo add aqua https://aquasecurity.github.io/helm-charts/
+          helm repo add aqua \
+            https://aquasecurity.github.io/helm-charts/
+
           helm repo update
 
           helm upgrade --install tracee aqua/tracee \
             --namespace tracee \
             --create-namespace \
+            --set hostPID=true \
             --timeout 10m
 
-          kubectl get pods -n tracee -o wide
-      - name: Debug Tracee Installation
+      - name: Check Tracee Installation
         if: always()
         run: |
-          echo "===== TRACEE PODS ====="
           kubectl get pods -n tracee -o wide || true
 
-          echo "===== TRACEE DAEMONSET ====="
-          kubectl get daemonset -n tracee || true
+          kubectl get daemonsets -n tracee || true
 
-          echo "===== POD DETAILS ====="
           kubectl describe pods -n tracee || true
 
-          echo "===== TRACEE LOGS ====="
-          kubectl logs -n tracee \
-            -l app.kubernetes.io/name=tracee \
-            --all-containers=true \
-            --tail=100 || true
-
-          echo "===== PREVIOUS CONTAINER LOGS ====="
-          kubectl logs -n tracee \
-            -l app.kubernetes.io/name=tracee \
-            --all-containers=true \
-            --previous \
-            --tail=100 || true
-
-          echo "===== KUBERNETES EVENTS ====="
           kubectl get events -n tracee \
             --sort-by=.metadata.creationTimestamp || true
 
@@ -71,9 +71,9 @@
         run: |
           kubectl rollout status daemonset/tracee \
             -n tracee \
-            --timeout=180s
+            --timeout=300s
 
-          kubectl get pods -n tracee -o wide
+          kubectl get pods -n tracee
 
       - name: Create Tracee Policy
         run: |
@@ -82,15 +82,13 @@
           kind: Policy
           metadata:
             name: thesis-runtime-policy
-            annotations:
-              description: Container runtime monitoring tests
           spec:
             scope:
               - container
             rules:
-              - event: security_file_open
               - event: openat
               - event: openat2
+              - event: security_file_open
               - event: sched_process_exec
           EOF
 
@@ -98,15 +96,7 @@
 
           kubectl get policies.tracee.aquasec.com
 
-      - name: Verify Tracee Policy
-        run: |
-          kubectl get policy thesis-runtime-policy -o yaml
-
-          kubectl get configmap tracee-policies \
-            -n tracee -o yaml || true
-
-          kubectl logs daemonset/tracee \
-            -n tracee --tail=100
+          sleep 15
 
       - name: Deploy Test Pod
         run: |
@@ -119,11 +109,11 @@
           kubectl wait \
             --for=condition=Ready \
             pod/${{ matrix.pod_name }} \
-            --timeout=120s
+            --timeout=180s
 
           kubectl get pod ${{ matrix.pod_name }} -o wide
 
-      - name: Record Test Container
+      - name: Record Container Information
         run: |
           kubectl get pod ${{ matrix.pod_name }} \
             -o jsonpath='{.status.containerStatuses[0].containerID}' \
@@ -134,17 +124,16 @@
 
           cat container-id.txt
 
-      - name: Start Runtime Monitoring
+      - name: Record Test Start Time
         run: |
           echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
 
-          kubectl logs daemonset/tracee \
-            -n tracee \
-            --since=5s > tracee-before-tests.log 2>&1
+          echo "TEST_START=$(date -u +%FT%TZ)" \
+            >> "$GITHUB_ENV"
 
           sleep 10
 
-      - name: Execute Runtime Tests
+      - name: Run Runtime Tests
         shell: bash
         run: |
           POD="${{ matrix.pod_name }}"
@@ -155,17 +144,22 @@
             local name="$1"
             shift
 
-            echo "===== $name =====" | tee -a test-results.txt
+            echo "===== $name =====" \
+              | tee -a test-results.txt
+
             echo "Start: $(date -u +%FT%TZ)" \
               | tee -a test-results.txt
 
             set +e
+
             kubectl exec "$POD" -- "$@" \
               >> test-results.txt 2>&1
-            status=$?
+
+            STATUS=$?
+
             set -e
 
-            echo "Exit code: $status" \
+            echo "Exit code: $STATUS" \
               | tee -a test-results.txt
 
             echo "End: $(date -u +%FT%TZ)" \
@@ -191,92 +185,37 @@
         run: |
           kubectl logs daemonset/tracee \
             -n tracee \
-            --since=10m \
+            --since-time="${TEST_START:-1970-01-01T00:00:00Z}" \
             --timestamps=true \
             > tracee.log 2>&1 || true
 
-          echo "===== SHADOW EVENTS ====="
+          echo "===== SHADOW ====="
           grep -i '/etc/shadow' tracee.log || true
 
-          echo "===== PASSWD EVENTS ====="
+          echo "===== PASSWD ====="
           grep -i '/etc/passwd' tracee.log || true
 
-          echo "===== PROCESS EXECUTION ====="
+          echo "===== SHELL ====="
           grep -i 'sched_process_exec' tracee.log || true
 
-      - name: Generate Detection Evidence
+      - name: Generate Detection Summary
         if: always()
         shell: bash
         run: |
-          echo "TRACEE DETECTION EVIDENCE" > detection-summary.txt
+          echo "Tracee Runtime Monitoring" \
+            > detection-summary.txt
+
           echo "Image: ${{ matrix.image_name }}:${{ matrix.image_tag }}" \
             >> detection-summary.txt
 
           echo "" >> detection-summary.txt
-          echo "Test container:" >> detection-summary.txt
-          cat container-id.txt >> detection-summary.txt 2>/dev/null || true
 
-          echo "" >> detection-summary.txt
-          echo "Shadow file references:" >> detection-summary.txt
-          grep -i '/etc/shadow' tracee.log \
-            >> detection-summary.txt || true
-
-          echo "" >> detection-summary.txt
-          echo "Passwd file references:" >> detection-summary.txt
-          grep -i '/etc/passwd' tracee.log \
-            >> detection-summary.txt || true
-
-          echo "" >> detection-summary.txt
-          echo "Process execution references:" \
+          echo "Test pod:" >> detection-summary.txt
+          echo "${{ matrix.pod_name }}" \
             >> detection-summary.txt
-          grep -i 'sched_process_exec' tracee.log \
-            >> detection-summary.txt || true
 
           echo "" >> detection-summary.txt
-          echo "Test command results:" >> detection-summary.txt
-          cat test-results.txt \
-            >> detection-summary.txt 2>/dev/null || true
 
-      - name: Calculate Runtime Duration
-        if: always()
-        run: |
-          END_TIME=$(date +%s)
-
-          if [ -n "${START_TIME:-}" ]; then
-            echo "Runtime duration: $((END_TIME-START_TIME)) seconds" \
-              > tracee-performance.txt
-          else
-            echo "Runtime duration unavailable" \
-              > tracee-performance.txt
-          fi
-
-      - name: Collect Kubernetes Information
-        if: always()
-        run: |
-          kubectl get pods -A -o wide \
-            > kubernetes-pods.txt || true
-
-          kubectl get nodes -o wide \
-            > kubernetes-nodes.txt || true
-
-          kubectl describe pod ${{ matrix.pod_name }} \
-            > test-pod-details.txt 2>&1 || true
-
-      - name: Upload Tracee Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tracee-${{ matrix.image_name }}
-          path: |
-            tracee.log
-            tracee-before-tests.log
-            detection-summary.txt
-            test-results.txt
-            container-id.txt
-            test-pod.yaml
-            tracee-policy.yaml
-            tracee-performance.txt
-            kubernetes-pods.txt
-            kubernetes-nodes.txt
-            test-pod-details.txt
-          if-no-files-found: warn
+          echo "Container ID:" >> detection-summary.txt
+          cat container-id.txt \
+            >> detection-summary.txt 2>/
