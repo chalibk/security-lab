@@ -35,9 +35,37 @@
           helm upgrade --install tracee aqua/tracee \
             --namespace tracee \
             --create-namespace \
-            --set hostPID=true \
-            --wait \
-            --timeout 5m
+            --timeout 10m
+
+          kubectl get pods -n tracee -o wide
+      - name: Debug Tracee Installation
+        if: always()
+        run: |
+          echo "===== TRACEE PODS ====="
+          kubectl get pods -n tracee -o wide || true
+
+          echo "===== TRACEE DAEMONSET ====="
+          kubectl get daemonset -n tracee || true
+
+          echo "===== POD DETAILS ====="
+          kubectl describe pods -n tracee || true
+
+          echo "===== TRACEE LOGS ====="
+          kubectl logs -n tracee \
+            -l app.kubernetes.io/name=tracee \
+            --all-containers=true \
+            --tail=100 || true
+
+          echo "===== PREVIOUS CONTAINER LOGS ====="
+          kubectl logs -n tracee \
+            -l app.kubernetes.io/name=tracee \
+            --all-containers=true \
+            --previous \
+            --tail=100 || true
+
+          echo "===== KUBERNETES EVENTS ====="
+          kubectl get events -n tracee \
+            --sort-by=.metadata.creationTimestamp || true
 
       - name: Wait for Tracee
         run: |
