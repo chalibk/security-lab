@@ -218,4 +218,79 @@ jobs:
 
           echo "Container ID:" >> detection-summary.txt
           cat container-id.txt \
-            >> detection-summary.txt 2>/
+            >> detection-summary.txt 2>/dev/null || true
+
+          echo "" >> detection-summary.txt
+
+          echo "Shadow references:" \
+            >> detection-summary.txt
+          grep -i '/etc/shadow' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+
+          echo "Passwd references:" \
+            >> detection-summary.txt
+          grep -i '/etc/passwd' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+
+          echo "Shell execution references:" \
+            >> detection-summary.txt
+          grep -i 'sched_process_exec' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+
+          echo "Test execution results:" \
+            >> detection-summary.txt
+          cat test-results.txt \
+            >> detection-summary.txt 2>/dev/null || true
+
+      - name: Calculate Runtime Duration
+        if: always()
+        run: |
+          END_TIME=$(date +%s)
+
+          if [ -n "${START_TIME:-}" ]; then
+            echo "Runtime duration: $((END_TIME-START_TIME)) seconds" \
+              > tracee-performance.txt
+          else
+            echo "Runtime duration unavailable" \
+              > tracee-performance.txt
+          fi
+
+      - name: Collect Kubernetes Information
+        if: always()
+        run: |
+          kubectl get pods -A -o wide \
+            > kubernetes-pods.txt || true
+
+          kubectl get nodes -o wide \
+            > kubernetes-nodes.txt || true
+
+          kubectl describe pod ${{ matrix.pod_name }} \
+            > test-pod-details.txt 2>&1 || true
+
+          helm list -n tracee \
+            > helm-releases.txt || true
+
+      - name: Upload Tracee Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracee-kind-${{ matrix.image_name }}
+          path: |
+            tracee.log
+            detection-summary.txt
+            test-results.txt
+            container-id.txt
+            test-pod.yaml
+            tracee-policy.yaml
+            tracee-performance.txt
+            kubernetes-pods.txt
+            kubernetes-nodes.txt
+            test-pod-details.txt
+            helm-releases.txt
+          if-no-files-found: warn
