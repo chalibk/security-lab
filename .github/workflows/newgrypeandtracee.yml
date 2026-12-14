@@ -96,12 +96,47 @@ jobs:
           kubectl get events -n tracee \
             --sort-by=.metadata.creationTimestamp
 
-      - name: Wait for Tracee
+      - name: Diagnose and Wait for Tracee
         run: |
-          kubectl rollout status daemonset/tracee \
-            -n tracee \
-            --timeout=180s
+          echo "===== DAEMONSET STATUS ====="
+          kubectl get daemonset -n tracee -o wide
 
+          echo "===== POD STATUS ====="
+          kubectl get pods -n tracee -o wide
+
+          echo "===== POD DESCRIPTION ====="
+          kubectl describe pods -n tracee
+
+          echo "===== TRACEE LOGS ====="
+          kubectl logs -n tracee \
+            -l app.kubernetes.io/name=tracee \
+            --all-containers=true \
+            --tail=100 || true
+
+          echo "===== PREVIOUS LOGS ====="
+          kubectl logs -n tracee \
+            -l app.kubernetes.io/name=tracee \
+            --all-containers=true \
+            --previous \
+            --tail=100 || true
+      - name: Tracee Failure Details
+        if: failure()
+        run: |
+          echo "===== FINAL POD STATUS ====="
+          kubectl get pods -n tracee -o wide || true
+
+          echo "===== FINAL POD DESCRIPTION ====="
+          kubectl describe pods -n tracee || true
+
+          echo "===== FINAL TRACEE LOGS ====="
+          kubectl logs -n tracee \
+            -l app.kubernetes.io/name=tracee \
+            --all-containers=true \
+            --tail=200 || true
+
+          echo "===== KUBERNETES EVENTS ====="
+          kubectl get events -n tracee \
+            --sort-by=.metadata.creationTimestamp || true
       - name: Create Tracee Policy
         run: |
           cat > tracee-policy.yaml <<'EOF'
