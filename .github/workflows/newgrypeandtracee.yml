@@ -1,11 +1,6 @@
-
-###############################################################################
-# TRACEE RUNTIME TESTS USING KIND KUBERNETES
-###############################################################################
-
   tracee-runtime-test:
-
     needs: grype-scan
+    runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
@@ -23,33 +18,15 @@
             image_tag: "22.04"
             pod_name: ubuntu-tracee-test
 
-    runs-on: ubuntu-latest
-
     steps:
-
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      #########################################################################
-      # CREATE KIND KUBERNETES CLUSTER
-      #########################################################################
-
-      - name: Create Kind Cluster
+      - name: Create KinD Cluster
         uses: helm/kind-action@v1
         with:
           version: v0.20.0
 
-      - name: Verify Kubernetes Cluster
-        run: |
-          kubectl cluster-info
-          kubectl get nodes -o wide
-          kubectl get pods -A
-
-      #########################################################################
-      # INSTALL TRACEE USING HELM
-      #########################################################################
-
-      
       - name: Install Tracee
         run: |
           helm repo add aqua https://aquasecurity.github.io/helm-charts/
@@ -59,58 +36,33 @@
             --namespace tracee \
             --create-namespace \
             --set hostPID=true \
+            --wait \
             --timeout 5m
 
-      - name: Debug Tracee Installation
-        if: always()
-        run: |
-          echo "===== HELM STATUS ====="
-          helm status tracee -n tracee || true
-
-          echo "===== TRACEE DAEMONSET ====="
-          kubectl get daemonset -n tracee -o wide || true
-
-          echo "===== TRACEE PODS ====="
-          kubectl get pods -n tracee -o wide || true
-
-          echo "===== POD DETAILS ====="
-          kubectl describe pods -n tracee || true
-
-          echo "===== TRACEE LOGS ====="
-          kubectl logs \
-            -n tracee \
-            -l app.kubernetes.io/name=tracee \
-            --all-containers=true \
-            --prefix=true \
-            --tail=300 || true
-
-          echo "===== KUBERNETES EVENTS ====="
-          kubectl get events -n tracee \
-            --sort-by=.metadata.creationTimestamp || true
-
-      - name: Wait For Tracee
+      - name: Wait for Tracee
         run: |
           kubectl rollout status daemonset/tracee \
             -n tracee \
             --timeout=180s
 
+          kubectl get pods -n tracee -o wide
 
-      #########################################################################
-      # CREATE CUSTOM TRACEE POLICY
-      #########################################################################
-
-      - name: Create Tracee Security Policy
+      - name: Create Tracee Policy
         run: |
           cat > tracee-policy.yaml <<'EOF'
           apiVersion: tracee.aquasec.com/v1beta1
           kind: Policy
           metadata:
             name: thesis-runtime-policy
+            annotations:
+              description: Container runtime monitoring tests
           spec:
             scope:
-              - global
+              - container
             rules:
+              - event: security_file_open
               - event: openat
+              - event: openat2
               - event: sched_process_exec
           EOF
 
@@ -118,9 +70,15 @@
 
           kubectl get policies.tracee.aquasec.com
 
-      #########################################################################
-      # DEPLOY TEST POD
-      #########################################################################
+      - name: Verify Tracee Policy
+        run: |
+          kubectl get policy thesis-runtime-policy -o yaml
+
+          kubectl get configmap tracee-policies \
+            -n tracee -o yaml || true
+
+          kubectl logs daemonset/tracee \
+            -n tracee --tail=100
 
       - name: Deploy Test Pod
         run: |
@@ -135,130 +93,146 @@
             pod/${{ matrix.pod_name }} \
             --timeout=120s
 
-          kubectl get pods -o wide
+          kubectl get pod ${{ matrix.pod_name }} -o wide
 
-      #########################################################################
-      # START PERFORMANCE TIMER
-      #########################################################################
-
-      - name: Record Runtime Start Time
+      - name: Record Test Container
         run: |
-          echo "START_TIME=$(date +%s)" >> $GITHUB_ENV
+          kubectl get pod ${{ matrix.pod_name }} \
+            -o jsonpath='{.status.containerStatuses[0].containerID}' \
+            > container-id.txt
 
-      #########################################################################
-      # ATTACK 1 - READ SHADOW FILE
-      #########################################################################
+          kubectl get pod ${{ matrix.pod_name }} \
+            -o yaml > test-pod.yaml
 
-      - name: Attack 1 - Read Sensitive File
-        continue-on-error: true
+          cat container-id.txt
+
+      - name: Start Runtime Monitoring
         run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
+          echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
+
+          kubectl logs daemonset/tracee \
+            -n tracee \
+            --since=5s > tracee-before-tests.log 2>&1
+
+          sleep 10
+
+      - name: Execute Runtime Tests
+        shell: bash
+        run: |
+          POD="${{ matrix.pod_name }}"
+
+          : > test-results.txt
+
+          run_test() {
+            local name="$1"
+            shift
+
+            echo "===== $name =====" | tee -a test-results.txt
+            echo "Start: $(date -u +%FT%TZ)" \
+              | tee -a test-results.txt
+
+            set +e
+            kubectl exec "$POD" -- "$@" \
+              >> test-results.txt 2>&1
+            status=$?
+            set -e
+
+            echo "Exit code: $status" \
+              | tee -a test-results.txt
+
+            echo "End: $(date -u +%FT%TZ)" \
+              | tee -a test-results.txt
+
+            sleep 15
+          }
+
+          run_test "READ_SHADOW" \
             cat /etc/shadow
 
-          sleep 15
+          run_test "MODIFY_PASSWD" \
+            sh -c 'echo thesis-test >> /etc/passwd'
 
-      #########################################################################
-      # ATTACK 2 - MODIFY PASSWD
-      #########################################################################
+          run_test "SHELL_EXECUTION" \
+            sh -c 'id'
 
-      - name: Attack 2 - Modify Passwd
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            sh -c "echo thesis-test >> /etc/passwd"
-
-          sleep 15
-
-      #########################################################################
-      # ATTACK 3 - SHELL EXECUTION
-      #########################################################################
-
-      - name: Attack 3 - Shell Execution
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
-            sh -c "id"
-
-          sleep 15
-
-      #########################################################################
-      # BENIGN ACTIVITY
-      #########################################################################
-
-      - name: Benign Activity
-        continue-on-error: true
-        run: |
-          kubectl exec ${{ matrix.pod_name }} -- \
+          run_test "BENIGN_ACTIVITY" \
             touch /tmp/normal-file.txt
-
-          sleep 15
-
-      #########################################################################
-      # CALCULATE RUNTIME PERFORMANCE
-      #########################################################################
-
-      - name: Calculate Runtime Performance
-        if: always()
-        run: |
-          END_TIME=$(date +%s)
-
-          echo "Runtime Test Time: $((END_TIME-START_TIME)) seconds" \
-            > tracee-performance.txt
-
-          echo "" >> tracee-performance.txt
-          echo "CPU INFORMATION" >> tracee-performance.txt
-          lscpu >> tracee-performance.txt
-
-          echo "" >> tracee-performance.txt
-          echo "MEMORY INFORMATION" >> tracee-performance.txt
-          free -m >> tracee-performance.txt
-
-      #########################################################################
-      # COLLECT TRACEE LOGS
-      #########################################################################
 
       - name: Collect Tracee Logs
         if: always()
         run: |
-          kubectl logs \
+          kubectl logs daemonset/tracee \
             -n tracee \
-            -l app.kubernetes.io/name=tracee \
-            --all-containers=true \
-            --prefix=true \
-            --tail=5000 > tracee.log 2>&1 || true
+            --since=10m \
+            --timestamps=true \
+            > tracee.log 2>&1 || true
 
           echo "===== SHADOW EVENTS ====="
-          grep -i shadow tracee.log || true
+          grep -i '/etc/shadow' tracee.log || true
 
           echo "===== PASSWD EVENTS ====="
-          grep -i passwd tracee.log || true
+          grep -i '/etc/passwd' tracee.log || true
 
-          echo "===== FILE ACCESS EVENTS ====="
-          grep -i openat tracee.log || true
+          echo "===== PROCESS EXECUTION ====="
+          grep -i 'sched_process_exec' tracee.log || true
 
-          echo "===== PROCESS EXECUTION EVENTS ====="
-          grep -i sched_process_exec tracee.log || true
+      - name: Generate Detection Evidence
+        if: always()
+        shell: bash
+        run: |
+          echo "TRACEE DETECTION EVIDENCE" > detection-summary.txt
+          echo "Image: ${{ matrix.image_name }}:${{ matrix.image_tag }}" \
+            >> detection-summary.txt
 
-          echo "===== TRACEE LOGS ====="
-          cat tracee.log
+          echo "" >> detection-summary.txt
+          echo "Test container:" >> detection-summary.txt
+          cat container-id.txt >> detection-summary.txt 2>/dev/null || true
 
-      #########################################################################
-      # COLLECT KUBERNETES INFORMATION
-      #########################################################################
+          echo "" >> detection-summary.txt
+          echo "Shadow file references:" >> detection-summary.txt
+          grep -i '/etc/shadow' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+          echo "Passwd file references:" >> detection-summary.txt
+          grep -i '/etc/passwd' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+          echo "Process execution references:" \
+            >> detection-summary.txt
+          grep -i 'sched_process_exec' tracee.log \
+            >> detection-summary.txt || true
+
+          echo "" >> detection-summary.txt
+          echo "Test command results:" >> detection-summary.txt
+          cat test-results.txt \
+            >> detection-summary.txt 2>/dev/null || true
+
+      - name: Calculate Runtime Duration
+        if: always()
+        run: |
+          END_TIME=$(date +%s)
+
+          if [ -n "${START_TIME:-}" ]; then
+            echo "Runtime duration: $((END_TIME-START_TIME)) seconds" \
+              > tracee-performance.txt
+          else
+            echo "Runtime duration unavailable" \
+              > tracee-performance.txt
+          fi
 
       - name: Collect Kubernetes Information
         if: always()
         run: |
-          kubectl get pods -A -o wide > kubernetes-pods.txt || true
-          kubectl get nodes -o wide > kubernetes-nodes.txt || true
+          kubectl get pods -A -o wide \
+            > kubernetes-pods.txt || true
 
-          kubectl describe pod \
-            ${{ matrix.pod_name }} \
+          kubectl get nodes -o wide \
+            > kubernetes-nodes.txt || true
+
+          kubectl describe pod ${{ matrix.pod_name }} \
             > test-pod-details.txt 2>&1 || true
-
-      #########################################################################
-      # UPLOAD RESULTS
-      #########################################################################
 
       - name: Upload Tracee Results
         if: always()
@@ -267,9 +241,14 @@
           name: tracee-${{ matrix.image_name }}
           path: |
             tracee.log
+            tracee-before-tests.log
+            detection-summary.txt
+            test-results.txt
+            container-id.txt
+            test-pod.yaml
+            tracee-policy.yaml
             tracee-performance.txt
             kubernetes-pods.txt
             kubernetes-nodes.txt
             test-pod-details.txt
-            tracee-policy.yaml
           if-no-files-found: warn
